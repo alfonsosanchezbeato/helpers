@@ -1,34 +1,72 @@
-#!/bin/sh -ex
+#!/bin/sh -exu
 
-# Root, but just due to permissions of swtpm-sock... I think
-if [ "$(id -u)" -ne 0 ]; then
-    printf "Please run as root\n"
+# Runs an arm64 image with UEFI (secure boot vars) and a software TPM.
+#
+# To install dependencies:
+# Debian/Ubuntu: sudo apt install qemu-system-arm qemu-efi-aarch64 swtpm
+# MacOS:         brew install qemu swtpm
+#
+# The TPM is provided by a swtpm process started by this script. TPM state is
+# persisted in ./tpm2-00.permall (delete it to reset the TPM).
+#
+# UEFI variables are read/written from ./AAVMF_VARS.ms.fd by default (copy it
+# from /usr/share/AAVMF/ on Debian/Ubuntu). Override with UEFI_VARS=<file>. It
+# must have the same size as the firmware code file (64 MiB usually).
+#
+# The UEFI firmware code is searched for in the usual system locations. Override
+# with UEFI_CODE=<file>, e.g. to use the AAVMF_CODE.fd that matches the vars
+# file when the system one does not (as happens on MacOS with Homebrew).
+#
+# MacOS: Homebrew has no UEFI vars with Microsoft keys, so take both firmware
+# files from the Ubuntu qemu-efi-aarch64 package. Pick a version from
+# https://archive.ubuntu.com/ubuntu/pool/main/e/edk2/ and run (needs zstd, as
+# bsdtar cannot decompress the data.tar.zst member):
+#   brew install zstd
+#   deb=qemu-efi-aarch64_<version>_all.deb
+#   curl -LO https://archive.ubuntu.com/ubuntu/pool/main/e/edk2/"$deb"
+#   mkdir aavmf && tar -xf "$deb" -C aavmf data.tar.zst
+#   zstd -dc aavmf/data.tar.zst | tar -xf - -C aavmf ./usr/share/AAVMF
+#   cp -L aavmf/usr/share/AAVMF/AAVMF_CODE.fd \
+#       aavmf/usr/share/AAVMF/AAVMF_VARS.ms.fd .
+#   rm -rf aavmf "$deb"
+#   UEFI_CODE=AAVMF_CODE.fd ./run-tpm-arm64.sh <image>
+#
+# To install from an ISO, as run-iso-arm64.sh does, set ISO_PATH=<iso>. Then
+# <image_file> is (re)created as an empty disk of DISK_SIZE (75G by default)
+# and the ISO is attached as a CD-ROM. Note that this wipes <image_file>.
+
+if [ $# -lt 1 ]; then
+    printf "Usage: %s <image_file> <more_qemu_options>\n" "$(basename "$0")"
     exit 1
 fi
-if [ $# -ne 1 ]; then
-    printf "Usage: %s <image_file>\n" "$(basename "$0")"
+image=$1
+shift
+
+# See run-arm64.sh for details on these defaults.
+: "${QEMU_ACCEL:=tcg,thread=multi}"
+# QEMU_CPU: use max or cortex-a57 on x86
+: "${QEMU_CPU:=max}"
+: "${QEMU_SMP:=2}"
+: "${QEMU_MEM:=4096}"
+: "${QEMU_PORT:=8022}"
+: "${UEFI_VARS:=AAVMF_VARS.ms.fd}"
+: "${ISO_PATH:=}"
+: "${DISK_SIZE:=75G}"
+
+if [ -n "$ISO_PATH" ] && [ ! -f "$ISO_PATH" ]; then
+    printf "ISO file not found (%s)\n" "$ISO_PATH" >&2
     exit 1
 fi
-if [ ! -f AAVMF_VARS.ms.fd ]; then
-    printf "Please copy around UEFI vars file\n"
-fi
-if [ -f tpm2-00.permall ]; then
-    # We have TPM state
-    snap stop test-snapd-swtpm
-    cp tpm2-00.permall /var/snap/test-snapd-swtpm/current/
-    snap start test-snapd-swtpm
-else
-    # Reset TPM
-    snap stop test-snapd-swtpm
-    rm -f /var/snap/test-snapd-swtpm/current/tpm2-00.permall
-    snap start test-snapd-swtpm
+
+if [ ! -f "$UEFI_VARS" ]; then
+    printf "Please copy around UEFI vars file (%s)\n" "$UEFI_VARS" >&2
+    exit 1
 fi
 
-finish() {
-    # Backup TPM state
-    cp /var/snap/test-snapd-swtpm/current/tpm2-00.permall .
-}
-trap finish EXIT
+if ! command -v swtpm >/dev/null 2>&1; then
+    printf "swtpm not found, please install it\n" >&2
+    exit 1
+fi
 
 # RHEL-family QEMU packages use /usr/libexec/qemu-kvm for the native system
 # emulator. Keep the upstream binary name for cross-architecture emulation.
@@ -42,13 +80,15 @@ fi
 
 # Locate the aarch64 UEFI firmware. Search the well-known Linux AAVMF/edk2
 # locations first, then the data dirs QEMU itself reports via "-L help" (this
-# covers Homebrew/macOS regardless of the installed version).
-firmware=
-fw_names="AAVMF_CODE.fd QEMU_EFI.fd QEMU_EFI-pflash.raw QEMU_EFI-silent-pflash.raw edk2-aarch64-code.fd"
+# covers Homebrew/macOS regardless of the installed version). Only pflash
+# images are valid here, as the vars are loaded in a second pflash unit.
+firmware=${UEFI_CODE:-}
+fw_names="AAVMF_CODE.fd QEMU_EFI-pflash.raw edk2-aarch64-code.fd"
 fw_dirs="/usr/share/AAVMF /usr/share/qemu-efi-aarch64 /usr/share/edk2/aarch64 /usr/share/qemu"
 fw_dirs="$fw_dirs $("$QEMU_BIN" -L help 2>/dev/null || true)"
 
 for d in $fw_dirs; do
+    [ -z "$firmware" ] || break
     [ -d "$d" ] || continue
     for n in $fw_names; do
         if [ -f "$d/$n" ]; then
@@ -58,29 +98,73 @@ for d in $fw_dirs; do
     done
 done
 
+if [ -n "${UEFI_CODE:-}" ] && [ ! -f "$UEFI_CODE" ]; then
+    printf "UEFI code file not found (%s)\n" "$UEFI_CODE" >&2
+    exit 1
+fi
 if [ -z "$firmware" ]; then
-    printf "Could not locate aarch64 UEFI firmware\n" >&2
+    printf "Could not locate aarch64 UEFI pflash firmware\n" >&2
     exit 1
 fi
 
-tpm_sock=/var/snap/test-snapd-swtpm/current/swtpm-sock
+if [ -n "$ISO_PATH" ]; then
+    rm -f "$image"
+    truncate -s "$DISK_SIZE" "$image"
+    set -- -cdrom "$ISO_PATH" "$@"
+fi
+
+# With HVF, the 1 KiB PPI RAM region of tpm-tis-device cannot be mapped with
+# the 16 KiB host pages of Apple Silicon and QEMU aborts with HV_BAD_ARGUMENT,
+# so disable the TPM Physical Presence Interface in that case.
+tpm_dev_opts=tpmdev=tpm0
+case "$QEMU_ACCEL" in
+    hvf*) tpm_dev_opts=$tpm_dev_opts,ppi=off ;;
+esac
+
+# Socket in a short path in /tmp to keep within unix socket path length
+# limits. TPM state is stored directly in the current directory.
+sock_dir=$(mktemp -d /tmp/swtpm.XXXXXX)
+tpm_sock=$sock_dir/swtpm-sock
+swtpm_pid=
+
+finish() {
+    if [ -n "$swtpm_pid" ]; then
+        kill "$swtpm_pid" 2>/dev/null || true
+        wait "$swtpm_pid" 2>/dev/null || true
+    fi
+    rm -rf "$sock_dir"
+}
+trap finish EXIT
+
+swtpm socket --tpm2 --tpmstate dir="$PWD" \
+      --ctrl type=unixio,path="$tpm_sock" --terminate &
+swtpm_pid=$!
+i=0
+while [ ! -S "$tpm_sock" ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 50 ] || ! kill -0 "$swtpm_pid" 2>/dev/null; then
+        printf "swtpm failed to start\n" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
 
 # Re: random numbers, see https://bugzilla.redhat.com/show_bug.cgi?id=1579518
-
-"$QEMU_BIN" -machine virt -cpu cortex-a57 -smp 2 -m 4096 \
- 	-drive file="$firmware",if=pflash,format=raw,unit=0,readonly=on \
- 	-drive file=AAVMF_VARS.ms.fd,if=pflash,format=raw,unit=1 \
-        -netdev user,id=net0,hostfwd=tcp::8022-:22 \
-        -device virtio-net-pci,netdev=net0 \
- 	-drive "file=$1",if=none,format=raw,id=disk1 \
-	-device virtio-blk-pci,drive=disk1,bootindex=1,serial=DISK000A \
-        -chardev socket,id=chrtpm,path=$tpm_sock \
-	-tpmdev emulator,id=tpm0,chardev=chrtpm \
-	-device tpm-tis-device,tpmdev=tpm0 \
-        -object rng-random,filename=/dev/urandom,id=rng0 \
-        -device virtio-rng-pci,rng=rng0,id=rng-device0 \
-        -device virtio-gpu-pci \
-        -device qemu-xhci,id=xhci \
-        -device usb-kbd,bus=xhci.0 \
-        -device virtio-mouse \
-        -serial mon:stdio
+"$QEMU_BIN" -machine virt -accel "$QEMU_ACCEL" -cpu "$QEMU_CPU" \
+                        -smp "$QEMU_SMP" -m "$QEMU_MEM" \
+                        -drive file="$firmware",if=pflash,format=raw,unit=0,readonly=on \
+                        -drive file="$UEFI_VARS",if=pflash,format=raw,unit=1 \
+                        -netdev user,id=net0,hostfwd=tcp::"$QEMU_PORT"-:22 \
+                        -device virtio-net-pci,netdev=net0 \
+                        -drive file="$image",if=none,format=raw,id=disk1 \
+                        -device virtio-blk-pci,drive=disk1,bootindex=1,serial=DISK000A \
+                        -chardev socket,id=chrtpm,path="$tpm_sock" \
+                        -tpmdev emulator,id=tpm0,chardev=chrtpm \
+                        -device tpm-tis-device,"$tpm_dev_opts" \
+                        -object rng-random,filename=/dev/urandom,id=rng0 \
+                        -device virtio-rng-pci,rng=rng0,id=rng-device0 \
+                        -device virtio-gpu-pci \
+                        -device qemu-xhci,id=xhci \
+                        -device usb-kbd,bus=xhci.0 \
+                        -device virtio-mouse \
+                        -serial mon:stdio "$@"
