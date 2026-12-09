@@ -34,6 +34,10 @@
 # To install from an ISO, as run-iso-arm64.sh does, set ISO_PATH=<iso>. Then
 # <image_file> is (re)created as an empty disk of DISK_SIZE (75G by default)
 # and the ISO is attached as a CD-ROM. Note that this wipes <image_file>.
+#
+# MacOS: the Ubuntu 2026.05 AAVMF firmware hangs under HVF after "Start boot
+# option" (the vCPU sits in WFI forever), so use the default TCG accelerator
+# with it, or the Homebrew firmware (which has no Secure Boot keys) with HVF.
 
 if [ $# -lt 1 ]; then
     printf "Usage: %s <image_file> <more_qemu_options>\n" "$(basename "$0")"
@@ -110,7 +114,12 @@ fi
 if [ -n "$ISO_PATH" ]; then
     rm -f "$image"
     truncate -s "$DISK_SIZE" "$image"
-    set -- -cdrom "$ISO_PATH" "$@"
+    # Not using -cdrom: the disk has bootindex=1, and with a boot order set
+    # the firmware only connects the devices listed in it, so the ISO also
+    # needs a bootindex. Use 2 so the installed system boots after the
+    # installer reboots.
+    set -- -drive file="$ISO_PATH",if=none,format=raw,media=cdrom,readonly=on,id=cd0 \
+        -device virtio-blk-pci,drive=cd0,bootindex=2 "$@"
 fi
 
 # With HVF, the 1 KiB PPI RAM region of tpm-tis-device cannot be mapped with
