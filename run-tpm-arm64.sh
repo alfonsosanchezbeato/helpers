@@ -159,6 +159,7 @@ while [ ! -S "$tpm_sock" ]; do
 done
 
 # Re: random numbers, see https://bugzilla.redhat.com/show_bug.cgi?id=1579518
+# -device virtio-tablet to prevent mouse drift if using vnc
 "$QEMU_BIN" -machine virt -accel "$QEMU_ACCEL" -cpu "$QEMU_CPU" \
                         -smp "$QEMU_SMP" -m "$QEMU_MEM" \
                         -drive file="$firmware",if=pflash,format=raw,unit=0,readonly=on \
