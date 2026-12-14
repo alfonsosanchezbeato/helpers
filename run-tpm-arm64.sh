@@ -3,11 +3,17 @@
 # Runs an arm64 image with UEFI (secure boot vars) and a software TPM.
 #
 # To install dependencies:
-# Debian/Ubuntu: sudo apt install qemu-system-arm qemu-efi-aarch64 swtpm
+# Debian/Ubuntu: sudo apt install qemu-system-arm qemu-efi-aarch64 swtpm swtpm-tools
 # MacOS:         brew install qemu swtpm
 #
 # The TPM is provided by a swtpm process started by this script. TPM state is
-# persisted in ./tpm2-00.permall (delete it to reset the TPM).
+# persisted in ./tpm2-00.permall (delete it to reset the TPM). When there is no
+# state, or when installing from an ISO (see ISO_PATH below), the state is
+# (re)created with swtpm_setup and only the PCR banks in TPM_PCR_BANKS (sha256
+# by default). Without swtpm_setup, swtpm activates all four banks, and the
+# four digests per event make the boot overflow the 64 KiB TCG event log of
+# AAVMF before the kernel is measured. PCR4/PCR5 then no longer match the
+# log, which breaks TPM-backed FDE (snapd reports no-suitable-pcr-bank).
 #
 # UEFI variables are read/written from ./AAVMF_VARS.ms.fd by default (copy it
 # from /usr/share/AAVMF/ on Debian/Ubuntu). Override with UEFI_VARS=<file>. It
@@ -33,7 +39,8 @@
 #
 # To install from an ISO, as run-iso-arm64.sh does, set ISO_PATH=<iso>. Then
 # <image_file> is (re)created as an empty disk of DISK_SIZE (75G by default)
-# and the ISO is attached as a CD-ROM. Note that this wipes <image_file>.
+# and the ISO is attached as a CD-ROM. Note that this wipes <image_file> and
+# resets the TPM.
 #
 # MacOS: the Ubuntu 2026.05 AAVMF firmware hangs under HVF after "Start boot
 # option" (the vCPU sits in WFI forever), so use the default TCG accelerator
@@ -56,6 +63,7 @@ shift
 : "${UEFI_VARS:=AAVMF_VARS.ms.fd}"
 : "${ISO_PATH:=}"
 : "${DISK_SIZE:=75G}"
+: "${TPM_PCR_BANKS:=sha256}"
 
 if [ -n "$ISO_PATH" ] && [ ! -f "$ISO_PATH" ]; then
     printf "ISO file not found (%s)\n" "$ISO_PATH" >&2
@@ -70,6 +78,15 @@ fi
 if ! command -v swtpm >/dev/null 2>&1; then
     printf "swtpm not found, please install it\n" >&2
     exit 1
+fi
+
+if [ ! -f tpm2-00.permall ] || [ -n "$ISO_PATH" ]; then
+    if ! command -v swtpm_setup >/dev/null 2>&1; then
+        printf "swtpm_setup not found, please install it (swtpm-tools)\n" >&2
+        exit 1
+    fi
+    swtpm_setup --tpm2 --tpmstate "$PWD" --pcr-banks "$TPM_PCR_BANKS" \
+        --overwrite
 fi
 
 # RHEL-family QEMU packages use /usr/libexec/qemu-kvm for the native system
