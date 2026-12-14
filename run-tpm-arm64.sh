@@ -42,6 +42,14 @@
 # and the ISO is attached as a CD-ROM. Note that this wipes <image_file> and
 # resets the TPM.
 #
+# The ISO boots after the disk by default. For TPM-backed FDE installs, set
+# ISO_BOOT_FIRST=1 so the ISO boots first: otherwise the firmware tries the
+# empty disk before the ISO, and the measured "Returning from EFI
+# Application" event makes snapd reject PCR4 (tpm-pcr-unusable). The VM then
+# boots the ISO again after the install, so power it off when the installer
+# finishes (e.g. with the offwhendone kernel parameter) and boot the installed
+# system by running this script again without ISO_PATH.
+#
 # MacOS: the Ubuntu 2026.05 AAVMF firmware hangs under HVF after "Start boot
 # option" (the vCPU sits in WFI forever), so use the default TCG accelerator
 # with it, or the Homebrew firmware (which has no Secure Boot keys) with HVF.
@@ -64,6 +72,8 @@ shift
 : "${ISO_PATH:=}"
 : "${DISK_SIZE:=75G}"
 : "${TPM_PCR_BANKS:=sha256}"
+: "${ISO_BOOT_FIRST:=0}"
+disk_bootindex=1
 
 if [ -n "$ISO_PATH" ] && [ ! -f "$ISO_PATH" ]; then
     printf "ISO file not found (%s)\n" "$ISO_PATH" >&2
@@ -131,12 +141,18 @@ fi
 if [ -n "$ISO_PATH" ]; then
     rm -f "$image"
     truncate -s "$DISK_SIZE" "$image"
-    # Not using -cdrom: the disk has bootindex=1, and with a boot order set
+    # Not using -cdrom: the disk has a bootindex, and with a boot order set
     # the firmware only connects the devices listed in it, so the ISO also
-    # needs a bootindex. Use 2 so the installed system boots after the
-    # installer reboots.
+    # needs a bootindex. By default it comes after the disk, so that the
+    # installed system boots after the installer reboots.
+    if [ "$ISO_BOOT_FIRST" = 1 ]; then
+        iso_bootindex=1
+        disk_bootindex=2
+    else
+        iso_bootindex=2
+    fi
     set -- -drive file="$ISO_PATH",if=none,format=raw,media=cdrom,readonly=on,id=cd0 \
-        -device virtio-blk-pci,drive=cd0,bootindex=2 "$@"
+        -device virtio-blk-pci,drive=cd0,bootindex="$iso_bootindex" "$@"
 fi
 
 # With HVF, the 1 KiB PPI RAM region of tpm-tis-device cannot be mapped with
@@ -184,7 +200,7 @@ done
                         -netdev user,id=net0,hostfwd=tcp::"$QEMU_PORT"-:22 \
                         -device virtio-net-pci,netdev=net0 \
                         -drive file="$image",if=none,format=raw,id=disk1 \
-                        -device virtio-blk-pci,drive=disk1,bootindex=1,serial=DISK000A \
+                        -device virtio-blk-pci,drive=disk1,bootindex="$disk_bootindex",serial=DISK000A \
                         -chardev socket,id=chrtpm,path="$tpm_sock" \
                         -tpmdev emulator,id=tpm0,chardev=chrtpm \
                         -device tpm-tis-device,"$tpm_dev_opts" \
