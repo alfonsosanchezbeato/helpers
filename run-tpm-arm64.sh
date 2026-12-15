@@ -95,6 +95,10 @@ if [ ! -f tpm2-00.permall ] || [ -n "$ISO_PATH" ]; then
         printf "swtpm_setup not found, please install it (swtpm-tools)\n" >&2
         exit 1
     fi
+    # We restrict the bank types to avoid overfilling the 64KiB TPM event log.
+    # This buffer's size is determined by UEFI (EDK2's MdeModulePkg.dec) so we
+    # would need to recompile EDK to change it. The size issue appears if the
+    # grub configuration file is big and the ran lines are all measured.
     swtpm_setup --tpm2 --tpmstate "$PWD" --pcr-banks "$TPM_PCR_BANKS" \
         --overwrite
 fi
