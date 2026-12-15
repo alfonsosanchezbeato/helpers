@@ -69,7 +69,7 @@ fi
                         -device virtio-gpu-pci \
                         -device qemu-xhci,id=xhci \
                         -device usb-kbd,bus=xhci.0 \
-                        -device virtio-mouse \
+                        -device virtio-tablet \
                         -serial mon:stdio "$@"
 exit 0
 
